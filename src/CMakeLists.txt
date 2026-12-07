@@ -228,6 +228,22 @@ else()
   string(APPEND LEAN_EXTRA_CXX_FLAGS " -D LEAN_MULTI_THREAD")
 endif()
 
+# Profile-guided optimization of the C++ runtime and the compiled Lean libraries (Clang only):
+# build with `LEAN_PGO_GENERATE=<dir>`, run a representative workload with the resulting binaries,
+# merge the raw profiles with `llvm-profdata merge -o lean.profdata <dir>`, then rebuild with
+# `LEAN_PGO_USE=<path to lean.profdata>`.
+set(LEAN_PGO_GENERATE "" CACHE PATH "Instrument for profile-guided optimization, writing raw profiles to this directory")
+set(LEAN_PGO_USE "" CACHE FILEPATH "Optimize with this merged profile (output of `llvm-profdata merge`)")
+set(LEAN_PGO_FLAGS "")
+if(LEAN_PGO_GENERATE)
+  set(LEAN_PGO_FLAGS "-fprofile-generate=${LEAN_PGO_GENERATE}")
+elseif(LEAN_PGO_USE)
+  set(LEAN_PGO_FLAGS "-fprofile-use=${LEAN_PGO_USE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin")
+endif()
+if(LEAN_PGO_FLAGS)
+  string(APPEND LEAN_EXTRA_CXX_FLAGS " ${LEAN_PGO_FLAGS}")
+endif()
+
 # Set Module Path
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/cmake/Modules")
 
@@ -786,6 +802,9 @@ string(APPEND LEANC_OPTS " -I${CMAKE_BINARY_DIR}/include")
 # Use CMake profile C++ flags for building Lean libraries, but do not embed in `leanc`
 string(TOUPPER "${CMAKE_BUILD_TYPE}" uppercase_CMAKE_BUILD_TYPE)
 string(APPEND LEANC_OPTS " ${CMAKE_CXX_FLAGS_${uppercase_CMAKE_BUILD_TYPE}}")
+if(LEAN_PGO_FLAGS)
+  string(APPEND LEANC_OPTS " ${LEAN_PGO_FLAGS}")
+endif()
 
 # Do embed flag for finding system headers and libraries in dev builds
 if(CMAKE_OSX_SYSROOT AND NOT LEAN_STANDALONE)
@@ -1277,7 +1296,9 @@ string(REPLACE "ROOT" "${CMAKE_BINARY_DIR}" LEANC_CC "${LEANC_CC}")
 string(REPLACE "ROOT" "${CMAKE_BINARY_DIR}" LEANC_INTERNAL_FLAGS "${LEANC_INTERNAL_FLAGS}")
 
 toml_escape("${LEAN_EXTRA_OPTS}" LEAN_EXTRA_OPTS_TOML)
-toml_escape("${LEANC_EXTRA_CC_FLAGS}" LEAN_MORE_LEANC_ARGS_TOML)
+# `LEAN_PGO_FLAGS` only apply to building Lean's own libraries, so they are not part of
+# `LEANC_EXTRA_CC_FLAGS`, which `leanc` also passes when compiling user code.
+toml_escape("${LEANC_EXTRA_CC_FLAGS} ${LEAN_PGO_FLAGS}" LEAN_MORE_LEANC_ARGS_TOML)
 # These are passed as untraced arguments because they include the sysroot path.
 # However, as they are untraced, Lake will not invalidate build artifacts if the sysroot changes.
 # As such, care must be taken when changing sysroots. Locally, artifacts can be manually cleaned via
