@@ -41,8 +41,19 @@ deriving BEq, Hashable, TypeName
 @[inline] private def whenHasVar {α} (e : Expr) (deps : α) (k : α → α) : α :=
   if e.hasFVar then k deps else deps
 
-private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
+/--
+Indices of the variables in `fvars` that occur in `e`, in increasing order. The recursive traversal
+does not remember shared subterms, which is exponential on the large, heavily shared types that some
+definitions have, so after visiting `fuel` deep nodes it falls back to `Expr.findExt?`, which visits
+each shared subterm once (for each variable). Subterms of depth at most 8 have at most `3 ^ 8` nodes
+and are walked without spending fuel. The fuel is kept in `deps[0]` as `fvars.size + fuel`, which can
+never equal a variable index, so that the hot path does not allocate.
+-/
+private def collectDeps (fvars : Array Expr) (e : Expr) (fuel := 8192) : Array Nat :=
   let rec visit (e : Expr) (deps : Array Nat) : Array Nat :=
+    let deep := e.approxDepth > 8
+    if deep && deps[0]! == fvars.size then deps else
+    let deps := if deep then deps.modify 0 (· - 1) else deps
     match e with
     | .app f a         => whenHasVar e deps (visit a ∘ visit f)
     | .forallE _ d b _ => whenHasVar e deps (visit b ∘ visit d)
@@ -55,8 +66,16 @@ private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
       | none   => deps
       | some i => if deps.contains i then deps else deps.push i
     | _ => deps
-  let deps := visit e #[]
-  deps.qsort (fun i j => i < j)
+  let deps := visit e #[fvars.size + fuel]
+  if deps[0]! != fvars.size then
+    (deps.extract 1).qsort (fun i j => i < j)
+  else Id.run do
+    let mut deps := #[]
+    for h : i in *...fvars.size do
+      let fvarId := fvars[i].fvarId!
+      if Option.isSome <| e.findExt? fun t => if !t.hasFVar then .done else if t.isFVarOf fvarId then .found else .visit then
+        deps := deps.push i
+    return deps
 
 /-- Update `hasFwdDeps` fields using new `backDeps` -/
 private def updateHasFwdDeps (pinfo : Array ParamInfo) (backDeps : Array Nat) : Array ParamInfo :=
