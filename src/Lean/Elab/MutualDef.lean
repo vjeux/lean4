@@ -512,6 +512,28 @@ private def useProofAsSorry (k : DefKind) : CoreM Bool := do
         return true
   return false
 
+/-- Result of `containsFVarUpTo` when the variable occurs. -/
+private def containsFVarFound : Nat := 2 ^ 62
+
+/--
+Like `e.containsFVar fvarId` but gives up after visiting `fuel` nodes. Returns
+`containsFVarFound` if the variable occurs, `0` if the fuel ran out, and otherwise the remaining
+fuel (a small `Nat`, so that the traversal does not allocate).
+-/
+private partial def containsFVarUpTo (fvarId : FVarId) (e : Expr) (fuel : Nat) : Nat :=
+  if fuel == 0 then 0
+  else if !e.hasFVar then fuel
+  else match e with
+    | .fvar id => if id == fvarId then containsFVarFound else fuel - 1
+    | .app f a => next a (containsFVarUpTo fvarId f (fuel - 1))
+    | .lam _ d b _ | .forallE _ d b _ => next b (containsFVarUpTo fvarId d (fuel - 1))
+    | .letE _ t v b _ => next b (next v (containsFVarUpTo fvarId t (fuel - 1)))
+    | .mdata _ b | .proj _ _ b => containsFVarUpTo fvarId b (fuel - 1)
+    | _ => fuel - 1
+where
+  next (e : Expr) (r : Nat) : Nat :=
+    if r == 0 || r == containsFVarFound then r else containsFVarUpTo fvarId e r
+
 private def elabFunValues (headers : Array DefViewElabHeader) (vars : Array Expr) (sc : Command.Scope) : TermElabM (Array Expr) :=
   headers.mapM fun header => do
     let mut reusableResult? := none
@@ -563,10 +585,18 @@ private def elabFunValues (headers : Array DefViewElabHeader) (vars : Array Expr
             let type ← instantiateMVars type
             Meta.check type
         if Linter.getLinterValue linter.unusedSectionVars (← Linter.getLinterOptions) && !header.type.hasSorry && !val.hasSorry then
+          -- `Expr.containsFVar` revisits a shared subterm at each of its occurrences, which is
+          -- exponential on large proof terms; past a node budget, use `findExt?`, which visits
+          -- each shared subterm once but is slower on ordinary terms.
+          let valContainsFVar (fvarId : FVarId) : Bool :=
+            match containsFVarUpTo fvarId val 100000 with
+            | 0 => Option.isSome <| val.findExt? fun e =>
+              if !e.hasFVar then .done else if e.isFVarOf fvarId then .found else .visit
+            | r => r == containsFVarFound
           let unusedVars ← vars.filterMapM fun var => do
             let varDecl ← var.fvarId!.getDecl
             return if sc.includedVars.contains varDecl.userName ||
-                header.type.containsFVar var.fvarId! || val.containsFVar var.fvarId! ||
+                header.type.containsFVar var.fvarId! || valContainsFVar var.fvarId! ||
                 (← vars.anyM (fun v => return (← v.fvarId!.getType).containsFVar var.fvarId!)) then
               none
             else
