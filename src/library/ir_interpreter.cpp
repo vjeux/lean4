@@ -28,6 +28,7 @@ functions, which have a (relatively) homogeneous ABI that we can use without run
 */
 #include <string>
 #include <vector>
+#include <memory>
 #include <shared_mutex>
 #ifdef LEAN_WINDOWS
 #include <windows.h>
@@ -409,6 +410,15 @@ class interpreter {
     };
     // caches symbol lookup successes _and_ failures
     name_hash_map<symbol_cache_entry> m_symbol_cache;
+    // Direct-mapped cache in front of `m_symbol_cache`, keyed by the address of the name object: call
+    // sites pass the same name objects, so a hit skips hashing and comparing names. `m_key` holds a
+    // reference so that the address cannot be reused by a different name while it is cached.
+    struct symbol_front_entry {
+        name m_key;
+        symbol_cache_entry const * m_entry = nullptr;
+    };
+    static constexpr size_t symbol_front_size = 512;
+    std::unique_ptr<symbol_front_entry[]> m_symbol_front;
 
     /** \brief Get current stack frame */
     inline frame & get_frame() {
@@ -419,9 +429,10 @@ class interpreter {
     inline value & var(var_id const & v) {
         // variables are 1-indexed
         size_t i = get_frame().m_arg_bp + v.get_small_value() - 1;
-        // we don't know the frame size (unless we do an additional IR pass), so we extend it dynamically
+        // we don't know the frame size (unless we do an additional IR pass), so we extend it dynamically;
+        // variables are mostly introduced in increasing order, so leave room for the next few
         if (i >= m_arg_stack.size()) {
-            m_arg_stack.resize(i + 1);
+            m_arg_stack.resize(i + 8);
         }
         return m_arg_stack[i];
     }
@@ -825,8 +836,18 @@ private:
 
     /** \brief Return cached lookup result for given unmangled function name in the current binary. */
     symbol_cache_entry lookup_symbol(name const & fn) {
+        if (!m_symbol_front) {
+            m_symbol_front.reset(new symbol_front_entry[symbol_front_size]);
+        }
+        symbol_front_entry & f = m_symbol_front[(reinterpret_cast<uintptr_t>(fn.raw()) >> 4) % symbol_front_size];
+        if (f.m_entry && f.m_key.raw() == fn.raw()) {
+            return *f.m_entry;
+        }
         auto e = m_symbol_cache.find(fn);
         if (e != m_symbol_cache.end()) {
+            // `m_symbol_cache` never erases, and its nodes do not move on rehash
+            f.m_key = fn;
+            f.m_entry = &e->second;
             return e->second;
         }
         std::shared_lock<std::shared_mutex> lock(*g_native_symbol_cache_mutex);
